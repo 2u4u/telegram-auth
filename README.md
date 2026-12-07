@@ -118,10 +118,12 @@ export const { router: authRouter, requireSession, AUTH_ENABLED, dispose } = aut
 app.use('/api/auth', authRouter);
 ```
 
-**4. Add env vars** (in `.env` / `.env.myapp-api` on the Pi)
+**4. Add env vars** (in the app's `.env` on the server)
 
 ```
-# TELEGRAM_BOT_TOKEN is deprecated and ignored by the managed sender.
+# Login links are sent via ntfc (mssge.ru → @ntfc_bot). Full keyed URL, https only.
+# Without it /request answers 502 (fails closed). TELEGRAM_BOT_TOKEN is ignored.
+NTFC_URL=https://mssge.ru/api/send-message/<NTFC_KEY>
 TELEGRAM_CHAT_ID=<your chat id>
 SESSION_SECRET=<random string>
 APP_URL=https://myapp.usmanov.me
