@@ -1,21 +1,32 @@
+// Login links go through ntfc (mssge.ru → @ntfc_bot), not a per-app bot.
+// NTFC_URL is the full keyed URL: https://mssge.ru/api/send-message/<NTFC_KEY>.
 // HTTPS only: the message carries the one-time login URL, which is a credential.
 // (Plain http:// is also answered with a 301, and fetch turns a redirected POST into a GET.)
-const LOGIN_MESSAGE_ENDPOINT = 'https://mssge.ru/api/send-message';
+export function loginMessageEndpoint(env: Record<string, string | undefined> = process.env): string | null {
+  const url = env.NTFC_URL?.trim();
+  return url && url.startsWith('https://') ? url : null;
+}
 
 export async function sendTelegramMessage(_botToken: string | undefined, _chatId: string, text: string): Promise<boolean> {
+  const endpoint = loginMessageEndpoint();
+  if (!endpoint) {
+    console.error('[telegram-auth] NTFC_URL is not set (or not https://) — cannot send login message');
+    return false;
+  }
   try {
-    const resp = await fetch(LOGIN_MESSAGE_ENDPOINT, {
+    const resp = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ message: text }),
     });
     if (!resp.ok) {
+      // Never log the endpoint: it contains the key.
       console.error('[telegram-auth] login message API error:', resp.status, await resp.text());
       return false;
     }
     return true;
   } catch (err) {
-    console.error('[telegram-auth] Failed to send login message:', err);
+    console.error('[telegram-auth] Failed to send login message:', err instanceof Error ? err.message : err);
     return false;
   }
 }
