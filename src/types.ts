@@ -3,9 +3,9 @@ export interface TelegramAuthConfig {
   cookieName: string;
   /** Deprecated: ignored. Login messages are sent through the managed message endpoint. */
   botToken?: string;
-  /** Chat IDs to send login links to. Supports multiple (broadcast). */
+  /** Chat IDs to send login codes to. Supports multiple (broadcast); each chat gets its own code. */
   chatIds: string[];
-  /** Public app URL, used to build the login link (no trailing slash) */
+  /** Public app URL: its host is named in the login message, it builds sendLoginLink URLs, and https adds Secure to the OTP cookie */
   appUrl: string;
   /** HMAC secret for signing session cookies. Auto-generated if omitted (resets on restart). */
   sessionSecret?: string;
@@ -17,7 +17,7 @@ export interface TelegramAuthConfig {
   secureCookie?: boolean;
   /** Development-only bypass for local auth debugging. Never enable in production. */
   devBypass?: boolean;
-  /** One-time token max age in ms. Default: 2 hours */
+  /** Login-link token (sendLoginLink) max age in ms. Default: 2 hours. Login codes always last 5 minutes. */
   tokenMaxAge?: number;
   /** Rate limit for login requests. Default: 3 per 10 minutes per IP */
   rateLimit?: { max: number; windowMs: number };
@@ -25,16 +25,16 @@ export interface TelegramAuthConfig {
   geoLookup?: boolean;
   /** Static bypass tokens accepted as Authorization: Bearer tokens (for automated clients like iOS Shortcuts) */
   staticTokens?: string[];
-  /** Called on successful login token request (before Telegram send) */
+  /** Called after a login code was sent */
   onLoginRequest?: (ip: string, ua: string, geo: string) => void;
-  /** Called on successful token verification (session created) */
+  /** Called when a code or login link created a session */
   onSessionCreated?: (ip: string, ua: string) => void;
-  /** Called on rejected token (expired or invalid) */
+  /** Called on a rejected login link token, or a rejected code (token is then 'otp') */
   onInvalidToken?: (ip: string, token: string) => void;
 }
 
 export interface TelegramAuth {
-  /** Express router mounting POST /request, GET + POST /login/:token, GET /check, GET /status */
+  /** Express router mounting POST /request, POST /verify, GET + POST /login/:token, GET /check, GET /status */
   router: import('express').Router;
   /** Express middleware requiring a valid session. */
   requireSession: import('express').RequestHandler;

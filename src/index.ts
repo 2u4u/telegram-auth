@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { Router, type Request, type Response, type NextFunction } from 'express';
+import { Router, json, type Request, type Response, type NextFunction } from 'express';
 import type { TelegramAuthConfig, TelegramAuth } from './types.js';
 import { parseCookies } from './cookies.js';
 import { createSessionManager } from './session.js';
@@ -7,7 +7,8 @@ import { createTokenStore } from './tokens.js';
 import { createRateLimiter } from './rateLimit.js';
 import { lookupGeo } from './geo.js';
 import { getStaticBearerToken } from './staticToken.js';
-import { broadcastLoginLink, sendTelegramMessage } from './telegram.js';
+import { broadcastLoginMessage, formatLoginMessage, sendTelegramMessage } from './telegram.js';
+import { createOtpStore, normalizeCode } from './otp.js';
 
 export type { TelegramAuthConfig, TelegramAuth } from './types.js';
 
@@ -65,9 +66,9 @@ export function createTelegramAuth(config: TelegramAuthConfig): TelegramAuth {
   const warnings = devBypass ? ['auth-dev-bypass-active'] : [];
 
   if (AUTH_ENABLED) {
-    console.log(`[telegram-auth] enabled — login links sent via managed message endpoint for ${chatIds.length} chat(s)`);
+    console.log(`[telegram-auth] enabled — login codes sent via managed message endpoint for ${chatIds.length} chat(s)`);
   } else {
-    console.warn('[telegram-auth] not configured — set chatIds to enable login links');
+    console.warn('[telegram-auth] not configured — set chatIds to enable login');
   }
 
   if (devBypass) {
@@ -76,9 +77,29 @@ export function createTelegramAuth(config: TelegramAuthConfig): TelegramAuth {
 
   const session = createSessionManager(sessionSecret, cookieName, sessionMaxAge, secureCookie);
   const tokenStore = createTokenStore(tokenMaxAge);
-  const tokenCleanupInterval = createTokenCleanupInterval(tokenStore);
   const rateLimiter = createRateLimiter(rateLimitConfig.max, rateLimitConfig.windowMs);
   const normalizedAppUrl = appUrl.replace(/\/$/, '');
+  const appHost = (() => { try { return new URL(normalizedAppUrl).host; } catch { return normalizedAppUrl; } })();
+
+  // One-time codes: 5 min, 5 wrong guesses per code, 10 guesses / 10 min per IP.
+  // The attempt id lives in an HttpOnly cookie, so a code only works in the
+  // browser that requested it. Path matches where the router is mounted.
+  const OTP_TTL_MS = 5 * 60_000;
+  const otpStore = createOtpStore(OTP_TTL_MS, 5);
+  const otpCookie = `${cookieName}_otp`;
+  const otpSecure = secureCookie || normalizedAppUrl.startsWith('https://') ? '; Secure' : '';
+  const verifyLimiter = createRateLimiter(10, 10 * 60_000);
+  function setOtpCookie(res: Response, value: string, maxAgeSec: number): void {
+    // append, not setHeader: session.set() may already have written Set-Cookie.
+    res.append(
+      'Set-Cookie',
+      `${otpCookie}=${value}; Path=/api/auth; HttpOnly; SameSite=Strict${otpSecure}; Max-Age=${maxAgeSec}`,
+    );
+  }
+
+  const tokenCleanupInterval = createTokenCleanupInterval({
+    cleanup() { tokenStore.cleanup(); otpStore.cleanup(); },
+  });
 
   function getSessionChatId(req: Request): string | null {
     const cookies = parseCookies(req.headers.cookie);
@@ -131,7 +152,7 @@ export function createTelegramAuth(config: TelegramAuthConfig): TelegramAuth {
     });
   });
 
-  // Generate one-time token, send login link via Telegram
+  // Send each chat its own one-time login code via Telegram
   router.post('/request', async (req: Request, res: Response) => {
     if (!AUTH_ENABLED) {
       res.status(503).json({ auth: 'not-configured', error: 'Auth not configured' });
@@ -152,23 +173,63 @@ export function createTelegramAuth(config: TelegramAuthConfig): TelegramAuth {
 
     tokenStore.cleanup();
 
-    // Generate a chat-bound token per recipient so the resulting session
-    // carries the clicker's chatId.
-    const buildLoginUrl = (chatId: string) =>
-      `${normalizedAppUrl}/api/auth/login/${tokenStore.generate(chatId)}`;
+    // Per recipient: its own code, typed into this browser, so the session
+    // carries that recipient's chatId.
+    const { attemptId, codes } = otpStore.start(chatIds);
+    const buildMessage = (chatId: string) =>
+      formatLoginMessage(appName, appHost, codes.get(chatId)!, ip, ua, geo);
 
-    const sent = await broadcastLoginLink(botToken, chatIds, appName, buildLoginUrl, ip, ua, geo);
+    const sent = await broadcastLoginMessage(botToken, chatIds, buildMessage);
 
     if (sent === 0) {
-      res.status(502).json({ error: 'Failed to send login link' });
+      res.status(502).json({ error: 'Failed to send login code' });
       return;
     }
 
+    setOtpCookie(res, attemptId, Math.floor(OTP_TTL_MS / 1000));
     onLoginRequest?.(ip, ua, geo);
     res.json({ ok: true });
   });
 
-  // Step 1 of the login link — never consumes the token (see CONFIRM_HTML).
+  // Verify the code typed into the browser that requested it → set session cookie
+  router.post('/verify', json(), (req: Request, res: Response) => {
+    if (!AUTH_ENABLED) {
+      res.status(503).json({ auth: 'not-configured', error: 'Auth not configured' });
+      return;
+    }
+
+    const ip = rateLimiter.getIp(req);
+    const ua = req.headers['user-agent'] ?? 'unknown';
+    if (verifyLimiter.isLimited(ip)) {
+      console.warn(`[telegram-auth] rate-limited code verify from ${ip}`);
+      res.status(429).json({ error: 'Too many attempts. Try again later.' });
+      return;
+    }
+    const code = normalizeCode((req.body as { code?: unknown } | undefined)?.code);
+    if (!code) { res.status(400).json({ error: 'Enter the 6-digit code.' }); return; }
+
+    const attemptId = parseCookies(req.headers.cookie)[otpCookie];
+    const result = otpStore.verify(attemptId, code);
+    if (result.status === 'ok') {
+      session.set(res, result.chatId);
+      setOtpCookie(res, '', 0);
+      console.log(`[telegram-auth] session created by code — chat ${result.chatId} | IP: ${ip} | UA: ${ua}`);
+      onSessionCreated?.(ip, ua);
+      res.json({ ok: true });
+      return;
+    }
+    console.warn(`[telegram-auth] code rejected (${result.status}) from ${ip}`);
+    onInvalidToken?.(ip, 'otp');
+    if (result.status === 'invalid') {
+      res.status(401).json({ error: `Wrong code. ${result.attemptsLeft} attempt(s) left.` });
+      return;
+    }
+    if (result.status === 'locked') setOtpCookie(res, '', 0);
+    res.status(401).json({ error: 'Code expired or used up. Request a new one.', expired: true });
+  });
+
+  // Login links (only sent by sendLoginLink, e.g. a bot /login command).
+  // Step 1 — never consumes the token (see CONFIRM_HTML).
   router.get('/login/:token', (req: Request<{ token: string }>, res: Response) => {
     if (!AUTH_ENABLED) {
       res.status(503).json({ auth: 'not-configured', error: 'Auth not configured' });

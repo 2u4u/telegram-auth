@@ -1,6 +1,6 @@
-// Login links go through ntfc (mssge.ru → @ntfc_bot), not a per-app bot.
+// Login messages go through ntfc (mssge.ru → @ntfc_bot), not a per-app bot.
 // NTFC_URL is the full keyed URL: https://mssge.ru/api/send-message/<NTFC_KEY>.
-// HTTPS only: the message carries the one-time login URL, which is a credential.
+// HTTPS only: the message carries a one-time login code (or link), which is a credential.
 // (Plain http:// is also answered with a 301, and fetch turns a redirected POST into a GET.)
 export function loginMessageEndpoint(env: Record<string, string | undefined> = process.env): string | null {
   const url = env.NTFC_URL?.trim();
@@ -31,13 +31,18 @@ export async function sendTelegramMessage(_botToken: string | undefined, _chatId
   }
 }
 
-function formatLoginMessage(appName: string, loginUrl: string, ip: string, ua: string, geo: string): string {
+export function formatLoginMessage(
+  appName: string,
+  host: string,
+  code: string,
+  ip: string,
+  ua: string,
+  geo: string,
+): string {
   return [
-    `🔐 ${appName} login link`,
+    `🔐 ${appName}: код входа ${code}`,
     '',
-    loginUrl,
-    '',
-    'Valid for 2 hours. One-time use.',
+    `Только для ${host}. Действует 5 минут, один раз. Никому не пересылайте.`,
     '',
     `📍 IP: ${ip}${geo ? ` (${geo})` : ''}`,
     `🌐 ${ua}`,
@@ -45,23 +50,17 @@ function formatLoginMessage(appName: string, loginUrl: string, ip: string, ua: s
 }
 
 /**
- * Sends a chat-bound login link to each chatId. The URL is built per-chat via
- * `buildLoginUrl`, so each recipient's session, when created, carries that
- * specific chatId.
+ * Sends each chatId its own login message with its own code, so the session
+ * created from it carries that specific chatId.
  */
-export async function broadcastLoginLink(
+export async function broadcastLoginMessage(
   botToken: string | undefined,
   chatIds: string[],
-  appName: string,
-  buildLoginUrl: (chatId: string) => string,
-  ip: string,
-  ua: string,
-  geo: string,
+  buildMessage: (chatId: string) => string,
 ): Promise<number> {
   let sent = 0;
   for (const chatId of chatIds) {
-    const text = formatLoginMessage(appName, buildLoginUrl(chatId), ip, ua, geo);
-    if (await sendTelegramMessage(botToken, chatId, text)) sent++;
+    if (await sendTelegramMessage(botToken, chatId, buildMessage(chatId))) sent++;
   }
   return sent;
 }
